@@ -306,7 +306,6 @@ export default function InstructorPage() {
                           variant="secondary"
                           className="w-full border-blue-200 text-blue-700 hover:bg-blue-50 sm:w-auto"
                           onClick={() => handleOpenSuggestionModal(learner)}
-                          disabled={!isFirebaseConfigured}
                         >
                           Add suggestion
                         </Button>

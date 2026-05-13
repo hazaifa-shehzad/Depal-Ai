@@ -52,6 +52,18 @@ function getRiskBadgeVariant(riskLevel: StoredCohortLearner["riskLevel"]): "dang
   return "success";
 }
 
+/**
+ * Get fallback learnerId from learner object
+ * Uses learner.id if available, otherwise generates one from learner name
+ */
+function getLearnerId(learner: StoredCohortLearner): string {
+  if (learner.id && typeof learner.id === "string" && learner.id.trim().length > 0) {
+    return learner.id;
+  }
+  // Fallback: generate ID from learner name
+  return learner.name.toLowerCase().replace(/\s+/g, "-");
+}
+
 export function InstructorSuggestionModal({
   learner,
   instructorName,
@@ -64,6 +76,7 @@ export function InstructorSuggestionModal({
     register,
     handleSubmit,
     reset,
+    watch,
     formState: { errors },
   } = useForm<InstructorSuggestionFormValues>({
     resolver: zodResolver(suggestionSchema),
@@ -73,6 +86,26 @@ export function InstructorSuggestionModal({
       actionType: "Mentor Check-in",
     },
   });
+
+  const watchedSuggestion = watch("suggestion");
+  const watchedPriority = watch("priority");
+  const watchedActionType = watch("actionType");
+
+  // Determine if form is valid for submission
+  const isSuggestionValid = watchedSuggestion.trim().length >= 10;
+  const isPrioritySelected = watchedPriority && watchedPriority.length > 0;
+  const isActionTypeSelected = watchedActionType && watchedActionType.length > 0;
+  const isFormValid = isSuggestionValid && isPrioritySelected && isActionTypeSelected && !isSaving;
+
+  // Determine disable reason for better UX
+  let disableReason = "";
+  if (!isSuggestionValid) {
+    disableReason = "Write at least 10 characters";
+  } else if (!isPrioritySelected) {
+    disableReason = "Choose priority";
+  } else if (!isActionTypeSelected) {
+    disableReason = "Choose action type";
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -88,7 +121,7 @@ export function InstructorSuggestionModal({
     if (!learner) return;
 
     await onSubmit({
-      learnerId: learner.id,
+      learnerId: getLearnerId(learner),
       learnerName: learner.name,
       instructorName,
       suggestion: values.suggestion,
@@ -105,13 +138,26 @@ export function InstructorSuggestionModal({
       description="Save a targeted intervention for this learner in Firestore."
       size="lg"
       footer={
-        <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
-          <Button type="button" variant="secondary" onClick={onClose} disabled={isSaving}>
-            Cancel
-          </Button>
-          <Button type="submit" form="instructor-suggestion-form" className="bg-blue-600 hover:bg-blue-700" isLoading={isSaving}>
-            Save suggestion
-          </Button>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            {!isFormValid && disableReason && (
+              <p className="text-xs font-semibold text-slate-500">{disableReason}</p>
+            )}
+          </div>
+          <div className="flex gap-3">
+            <Button type="button" variant="secondary" onClick={onClose} disabled={isSaving}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="instructor-suggestion-form"
+              className="bg-blue-600 hover:bg-blue-700"
+              isLoading={isSaving}
+              disabled={!isFormValid}
+            >
+              Save suggestion
+            </Button>
+          </div>
         </div>
       }
     >
@@ -129,14 +175,16 @@ export function InstructorSuggestionModal({
             </div>
           </div>
 
-          <Textarea
-            label="Suggestion"
-            placeholder="Write a focused intervention the learner should complete before the next checkpoint."
-            hint="Minimum 10 characters."
-            rows={5}
-            error={errors.suggestion?.message}
-            {...register("suggestion")}
-          />
+          <div className="space-y-2">
+            <Textarea
+              label="Suggestion"
+              placeholder="Write a focused intervention the learner should complete before the next checkpoint."
+              rows={5}
+              error={errors.suggestion?.message}
+              {...register("suggestion")}
+            />
+            <p className="text-xs font-semibold text-slate-500">Minimum 10 characters required.</p>
+          </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Select
