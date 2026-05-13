@@ -60,7 +60,13 @@ export interface AdaptivePathMilestone {
   objective: string;
   estimatedHours: number;
   evidence: string;
+  tasks?: string[];
+  resources?: string[];
+  successCriteria?: string;
+  aiTip?: string;
 }
+
+export type RoadmapItem = AdaptivePathMilestone;
 
 export interface AdaptivePathPlan {
   title: string;
@@ -110,6 +116,63 @@ export interface StoredLearningPathSummary {
 export interface StoredActiveLearner {
   profile: ActiveLearnerProfile;
   learningPath: StoredLearningPathSummary;
+}
+
+export interface StoredCohortLearner {
+  id: string;
+  name: string;
+  goal: string;
+  track: string;
+  experienceLevel: string;
+  weeklyHours: number;
+  preferredLearningStyle: string;
+  progress: number;
+  quizAverage: number;
+  attendance: number;
+  engagement: number;
+  riskScore: number;
+  riskLevel: "low" | "medium" | "high";
+  learningPath: StoredLearningPathSummary;
+  createdAt: string;
+}
+
+export interface AssistantLearnerContext {
+  name: string;
+  goal: string;
+  experienceLevel: string;
+  weeklyHours: number;
+  preferredLearningStyle: string;
+  learningPathTitle: string;
+  recommendedTrack: string;
+  roadmap: AdaptivePathMilestone[];
+  recommendations: string[];
+  successMetric: string;
+  progress: number;
+  quizAverage: number;
+  attendance: number;
+  engagement: number;
+  riskScore: number;
+  riskLevel: "low" | "medium" | "high";
+}
+
+export interface AssistantStructuredResponse {
+  answer: string;
+  suggestedActions: string[];
+  focusArea: string;
+  confidence: number;
+  source: "gemini" | "fallback";
+}
+
+export interface AssistantApiResponse extends AssistantStructuredResponse {
+  success: boolean;
+  assistant?: {
+    role: string;
+    answer: string;
+    suggestions: string[];
+    focusArea: string;
+    confidence: number;
+    source: "gemini" | "fallback";
+  };
 }
 
 export interface RiskPredictionInput {

@@ -2,12 +2,14 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
+import { useMergedLearners } from "@/hooks/use-merged-learners";
 import { AnimatedCard } from "@/components/motion/animated-card";
 import { AnimatedGrid } from "@/components/motion/animated-grid";
 import { AnimatedLink } from "@/components/motion/animated-link";
 import { AnimatedProgressBar } from "@/components/motion/animated-progress-bar";
 import { PageTransition } from "@/components/motion/page-transition";
 import { CountUpValue } from "@/components/shared/count-up-value";
+import type { StoredCohortLearner } from "@/types/ai";
 
 type Course = {
   id: string;
@@ -18,17 +20,6 @@ type Course = {
   completionRate: number;
 };
 
-type Learner = {
-  id: string;
-  name: string;
-  track: string;
-  progress: number;
-  quizAverage: number;
-  attendance: number;
-  engagement: number;
-  risk: string;
-};
-
 type SentimentSummary = {
   positive: number;
   neutral: number;
@@ -36,53 +27,115 @@ type SentimentSummary = {
   trend: string;
 };
 
+type DynamicCourse = Course;
+
+function normalizeTrackKey(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function roundAverage(values: number[]): number {
+  if (!values.length) return 0;
+  return Math.round(values.reduce((total, value) => total + value, 0) / values.length);
+}
+
+function inferCategoryFromTrack(track: string): string {
+  if (/data|analytics|analyst/i.test(track)) return "Data";
+  if (/machine learning|ml|ai/i.test(track)) return "AI";
+  if (/web|stack|engineering/i.test(track)) return "Engineering";
+  if (/cloud|devops/i.test(track)) return "Cloud";
+  if (/product/i.test(track)) return "Product";
+  return "Adaptive";
+}
+
+function buildDynamicCourses(courses: Course[], learners: StoredCohortLearner[]): DynamicCourse[] {
+  const groupedLearners = new Map<string, StoredCohortLearner[]>();
+
+  learners.forEach((learner) => {
+    const key = normalizeTrackKey(learner.track);
+    const currentGroup = groupedLearners.get(key) ?? [];
+    currentGroup.push(learner);
+    groupedLearners.set(key, currentGroup);
+  });
+
+  const mergedCourses = courses.map((course) => {
+    const key = normalizeTrackKey(course.title);
+    const matchedLearners = groupedLearners.get(key) ?? [];
+    groupedLearners.delete(key);
+
+    if (!matchedLearners.length) {
+      return course;
+    }
+
+    const enrolled = course.enrolled + matchedLearners.length;
+    const learnerCompletionRate = roundAverage(matchedLearners.map((learner) => learner.progress));
+    const completionRate = Math.round(
+      (course.completionRate * course.enrolled + learnerCompletionRate * matchedLearners.length) / enrolled,
+    );
+
+    return {
+      ...course,
+      enrolled,
+      completionRate,
+    };
+  });
+
+  groupedLearners.forEach((trackLearners, trackKey) => {
+    const track = trackLearners[0]?.track || "Personalized Learning Track";
+    mergedCourses.push({
+      id: `dynamic-${trackKey.replace(/[^a-z0-9]+/g, "-")}`,
+      title: track,
+      category: inferCategoryFromTrack(track),
+      durationWeeks: roundAverage(
+        trackLearners.map((learner) => learner.learningPath.durationWeeks ?? 6).filter((value) => Number.isFinite(value)),
+      ),
+      enrolled: trackLearners.length,
+      completionRate: roundAverage(trackLearners.map((learner) => learner.progress)),
+    });
+  });
+
+  return mergedCourses;
+}
+
 export default function AdminPage() {
   const [courses, setCourses] = useState<Course[]>([]);
-  const [learners, setLearners] = useState<Learner[]>([]);
   const [sentiment, setSentiment] = useState<SentimentSummary | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isApiLoading, setIsApiLoading] = useState(true);
+  const {
+    learners,
+    totalLearners,
+    avgProgress,
+    avgEngagement,
+    highRiskCount,
+    isReady,
+  } = useMergedLearners();
 
   useEffect(() => {
     async function loadAdminData() {
-      setIsLoading(true);
-      const [coursesResponse, learnersResponse, sentimentResponse] = await Promise.all([
+      setIsApiLoading(true);
+      const [coursesResponse, sentimentResponse] = await Promise.all([
         fetch("/api/courses"),
-        fetch("/api/learners"),
         fetch("/api/ai/sentiment"),
       ]);
 
-      const coursesPayload = await coursesResponse.json();
-      const learnersPayload = await learnersResponse.json();
-      const sentimentPayload = await sentimentResponse.json();
+      const coursesPayload = (await coursesResponse.json()) as { courses?: Course[] };
+      const sentimentPayload = (await sentimentResponse.json()) as { summary?: SentimentSummary };
 
       setCourses(coursesPayload.courses ?? []);
-      setLearners(learnersPayload.learners ?? []);
       setSentiment(sentimentPayload.summary ?? null);
-      setIsLoading(false);
+      setIsApiLoading(false);
     }
 
-    loadAdminData().catch(() => setIsLoading(false));
+    loadAdminData().catch(() => setIsApiLoading(false));
   }, []);
 
-  const analytics = useMemo(() => {
-    const totalLearners = learners.length;
-    const averageProgress = totalLearners
-      ? Math.round(learners.reduce((sum, learner) => sum + learner.progress, 0) / totalLearners)
-      : 0;
-    const averageEngagement = totalLearners
-      ? Math.round(learners.reduce((sum, learner) => sum + learner.engagement, 0) / totalLearners)
-      : 0;
-    const highRisk = learners.filter((learner) => learner.risk === "high").length;
-
-    return { totalLearners, averageProgress, averageEngagement, highRisk };
-  }, [learners]);
-
+  const courseRows = useMemo(() => buildDynamicCourses(courses, learners), [courses, learners]);
   const metricCards = [
-    { label: "Total learners", value: analytics.totalLearners, helper: "Across active programs" },
-    { label: "Avg progress", value: analytics.averageProgress, helper: "Learning completion", suffix: "%" },
-    { label: "Engagement", value: analytics.averageEngagement, helper: "Platform activity", suffix: "%" },
-    { label: "High risk", value: analytics.highRisk, helper: "Needs intervention" },
+    { label: "Total learners", value: totalLearners, helper: "Across active programs" },
+    { label: "Avg progress", value: avgProgress, helper: "Learning completion", suffix: "%" },
+    { label: "Engagement", value: avgEngagement, helper: "Platform activity", suffix: "%" },
+    { label: "High risk", value: highRiskCount, helper: "Needs intervention" },
   ];
+  const isLoading = !isReady || isApiLoading;
 
   return (
     <main className="page-shell">
@@ -96,6 +149,9 @@ export default function AdminPage() {
             <p className="body-muted mt-2 max-w-2xl">
               Monitor learning outcomes, course health, risk distribution, feedback sentiment, and operational decisions at scale.
             </p>
+            <span className="mt-3 inline-flex rounded-full bg-blue-50 px-4 py-2 text-xs font-black uppercase tracking-[0.2em] text-blue-700">
+              Demo cohort + onboarded learners
+            </span>
           </div>
           <AnimatedLink href="/demo" className="secondary-btn">
             API demo
@@ -139,7 +195,7 @@ export default function AdminPage() {
                     <span className="col-span-2">Learners</span>
                     <span className="col-span-3">Completion</span>
                   </div>
-                  {courses.map((course) => (
+                  {courseRows.map((course) => (
                     <AnimatedCard key={course.id} className="grid grid-cols-12 items-center border-t border-slate-200 px-4 py-4 text-sm">
                       <div className="col-span-5">
                         <p className="font-black text-slate-950">{course.title}</p>
@@ -154,7 +210,11 @@ export default function AdminPage() {
                           <span>Rate</span>
                           <span>{course.completionRate}%</span>
                         </div>
-                        <AnimatedProgressBar value={course.completionRate} indicatorClassName="bg-blue-600" ariaLabel={`${course.title} completion rate`} />
+                        <AnimatedProgressBar
+                          value={course.completionRate}
+                          indicatorClassName="bg-blue-600"
+                          ariaLabel={`${course.title} completion rate`}
+                        />
                       </div>
                     </AnimatedCard>
                   ))}

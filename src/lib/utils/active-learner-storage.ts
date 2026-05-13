@@ -41,6 +41,12 @@ function normalizeProfile(value: unknown): ActiveLearnerProfile {
 function normalizeMilestone(value: unknown, index: number, weeklyHours: number): AdaptivePathMilestone {
   const record = isRecord(value) ? value : {};
   const week = Math.max(1, Math.round(getNumber(record.week, index + 1)));
+  const tasks = Array.isArray(record.tasks)
+    ? record.tasks.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : undefined;
+  const resources = Array.isArray(record.resources)
+    ? record.resources.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : undefined;
 
   return {
     week,
@@ -48,6 +54,10 @@ function normalizeMilestone(value: unknown, index: number, weeklyHours: number):
     objective: getString(record.objective, "Complete focused lessons, hands-on practice, and a checkpoint review."),
     estimatedHours: Math.max(1, Math.round(getNumber(record.estimatedHours, Math.ceil(weeklyHours / 2)))),
     evidence: getString(record.evidence, "practice task"),
+    tasks,
+    resources,
+    successCriteria: typeof record.successCriteria === "string" ? record.successCriteria.trim() : undefined,
+    aiTip: typeof record.aiTip === "string" ? record.aiTip.trim() : undefined,
   };
 }
 

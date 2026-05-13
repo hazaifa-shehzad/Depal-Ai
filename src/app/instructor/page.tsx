@@ -1,12 +1,28 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
+import { InstructorSuggestionModal } from "@/components/instructor/instructor-suggestion-modal";
+import { useMergedLearners } from "@/hooks/use-merged-learners";
 import { AnimatedCard } from "@/components/motion/animated-card";
 import { AnimatedGrid } from "@/components/motion/animated-grid";
 import { AnimatedLink } from "@/components/motion/animated-link";
 import { PageTransition } from "@/components/motion/page-transition";
 import { CountUpValue } from "@/components/shared/count-up-value";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  createInstructorSuggestion,
+  getAllInstructorSuggestions,
+} from "@/features/instructor-intelligence/instructor-suggestions.service";
+import type {
+  CreateInstructorSuggestionInput,
+  InstructorSuggestion,
+} from "@/features/instructor-intelligence/instructor.types";
+import { APP_CONFIG } from "@/lib/constants/app-config";
+import { isFirebaseConfigured } from "@/lib/firebase";
+import type { StoredCohortLearner } from "@/types/ai";
 
 type Alert = {
   severity: "high" | "medium" | "low" | string;
@@ -17,28 +33,9 @@ type Alert = {
 
 type Insights = {
   cohort: string;
-  summary: {
-    totalLearners: number;
-    activeLearners: number;
-    completionRate: number;
-    averageQuizScore: number;
-    highRiskLearners: number;
-    mediumRiskLearners: number;
-  };
   alerts: Alert[];
   recommendedInterventions: string[];
   strugglingConcepts: string[];
-  topPerformingSegments: string[];
-};
-
-type Learner = {
-  id: string;
-  name: string;
-  track: string;
-  progress: number;
-  quizAverage: number;
-  attendance: number;
-  risk: string;
 };
 
 function severityClass(severity: string) {
@@ -47,37 +44,142 @@ function severityClass(severity: string) {
   return "border-emerald-200 bg-emerald-50 text-emerald-800";
 }
 
+function getCompletionRate(learners: StoredCohortLearner[]): number {
+  if (!learners.length) return 0;
+  return Math.round((learners.filter((learner) => learner.progress >= 70).length / learners.length) * 100);
+}
+
+function getAtRiskLearners(learners: StoredCohortLearner[]): StoredCohortLearner[] {
+  return [...learners]
+    .filter((learner) => learner.riskLevel !== "low" || learner.progress < 40)
+    .sort((firstLearner, secondLearner) => secondLearner.riskScore - firstLearner.riskScore);
+}
+
+function getPriorityBadgeVariant(priority: InstructorSuggestion["priority"]): "info" | "warning" | "danger" {
+  if (priority === "high") return "danger";
+  if (priority === "medium") return "warning";
+  return "info";
+}
+
+function formatSuggestionDate(isoDate: string): string {
+  const parsedDate = new Date(isoDate);
+
+  if (Number.isNaN(parsedDate.getTime())) {
+    return "Just now";
+  }
+
+  return new Intl.DateTimeFormat("en", {
+    month: "short",
+    day: "numeric",
+  }).format(parsedDate);
+}
+
+const DEFAULT_INSTRUCTOR_NAME = `${APP_CONFIG.shortName} Instructor`;
+
 export default function InstructorPage() {
   const [insights, setInsights] = useState<Insights | null>(null);
-  const [learners, setLearners] = useState<Learner[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isInsightsLoading, setIsInsightsLoading] = useState(true);
+  const [suggestions, setSuggestions] = useState<InstructorSuggestion[]>([]);
+  const [selectedLearner, setSelectedLearner] = useState<StoredCohortLearner | null>(null);
+  const [isSubmittingSuggestion, setIsSubmittingSuggestion] = useState(false);
+  const {
+    learners,
+    totalLearners,
+    avgQuiz,
+    highRiskCount,
+    mediumRiskCount,
+    isReady,
+  } = useMergedLearners();
 
   useEffect(() => {
-    async function loadData() {
-      setIsLoading(true);
-      const [insightsResponse, learnersResponse] = await Promise.all([
-        fetch("/api/ai/instructor-insights"),
-        fetch("/api/learners"),
-      ]);
-      const insightsPayload = await insightsResponse.json();
-      const learnersPayload = await learnersResponse.json();
-      setInsights(insightsPayload.insights);
-      setLearners(learnersPayload.learners ?? []);
-      setIsLoading(false);
+    async function loadInsights() {
+      setIsInsightsLoading(true);
+      const insightsResponse = await fetch("/api/ai/instructor-insights");
+      const insightsPayload = (await insightsResponse.json()) as { insights?: Insights };
+      setInsights(insightsPayload.insights ?? null);
+      setIsInsightsLoading(false);
     }
 
-    loadData().catch(() => setIsLoading(false));
+    loadInsights().catch(() => setIsInsightsLoading(false));
   }, []);
 
-  const atRiskLearners = learners.filter((learner) => learner.risk !== "low");
+  useEffect(() => {
+    if (!isFirebaseConfigured) return;
+
+    let isMounted = true;
+
+    async function loadSuggestions() {
+      try {
+        const savedSuggestions = await getAllInstructorSuggestions();
+        if (isMounted) {
+          setSuggestions(savedSuggestions);
+        }
+      } catch {
+        if (isMounted) {
+          setSuggestions([]);
+        }
+      }
+    }
+
+    loadSuggestions().catch(() => {
+      if (isMounted) {
+        setSuggestions([]);
+      }
+    });
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const atRiskLearners = useMemo(() => getAtRiskLearners(learners), [learners]);
+  const completionRate = useMemo(() => getCompletionRate(learners), [learners]);
+  const latestSuggestionsByLearnerId = useMemo(() => {
+    const suggestionMap = new Map<string, InstructorSuggestion>();
+
+    suggestions.forEach((suggestion) => {
+      if (!suggestionMap.has(suggestion.learnerId)) {
+        suggestionMap.set(suggestion.learnerId, suggestion);
+      }
+    });
+
+    return suggestionMap;
+  }, [suggestions]);
+  const isLoading = !isReady || isInsightsLoading;
   const summaryMetrics = [
-    { label: "Active learners", value: insights?.summary.activeLearners ?? 0 },
-    { label: "Completion", value: insights?.summary.completionRate ?? 0, suffix: "%" },
-    { label: "Avg quiz", value: insights?.summary.averageQuizScore ?? 0, suffix: "%" },
-    { label: "High risk", value: insights?.summary.highRiskLearners ?? 0 },
-    { label: "Medium risk", value: insights?.summary.mediumRiskLearners ?? 0 },
-    { label: "Total learners", value: insights?.summary.totalLearners ?? 0 },
+    { label: "Active learners", value: totalLearners },
+    { label: "Completion", value: completionRate, suffix: "%" },
+    { label: "Avg quiz", value: avgQuiz, suffix: "%" },
+    { label: "High risk", value: highRiskCount },
+    { label: "Medium risk", value: mediumRiskCount },
+    { label: "Total learners", value: totalLearners },
   ];
+
+  function handleOpenSuggestionModal(learner: StoredCohortLearner) {
+    setSelectedLearner(learner);
+  }
+
+  function handleCloseSuggestionModal() {
+    if (isSubmittingSuggestion) return;
+    setSelectedLearner(null);
+  }
+
+  async function handleCreateSuggestion(input: CreateInstructorSuggestionInput) {
+    setIsSubmittingSuggestion(true);
+
+    try {
+      const createdSuggestion = await createInstructorSuggestion(input);
+      setSuggestions((currentSuggestions) => [createdSuggestion, ...currentSuggestions]);
+      setSelectedLearner(null);
+      toast.success(`Suggestion saved for ${input.learnerName}.`);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unable to save the instructor suggestion right now.";
+      toast.error(message);
+    } finally {
+      setIsSubmittingSuggestion(false);
+    }
+  }
 
   return (
     <main className="page-shell">
@@ -91,6 +193,9 @@ export default function InstructorPage() {
             <p className="body-muted mt-2 max-w-2xl">
               Identify who is struggling, why they are struggling, and what intervention should happen next.
             </p>
+            <span className="mt-3 inline-flex rounded-full bg-blue-50 px-4 py-2 text-xs font-black uppercase tracking-[0.2em] text-blue-700">
+              Demo cohort + onboarded learners
+            </span>
           </div>
           <AnimatedLink href="/admin" className="secondary-btn">
             Admin analytics
@@ -107,8 +212,13 @@ export default function InstructorPage() {
           <div className="grid gap-6 lg:grid-cols-[1fr_0.9fr]">
             <AnimatedGrid as="section" className="space-y-6">
               <AnimatedCard className="dark-card p-6">
-                <p className="text-sm font-bold text-cyan-200">{insights?.cohort}</p>
-                <h2 className="mt-2 text-3xl font-black">Cohort health snapshot</h2>
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <p className="text-sm font-bold text-cyan-200">{insights?.cohort ?? "Adaptive Learning Cohort"}</p>
+                    <h2 className="mt-2 text-3xl font-black">Cohort health snapshot</h2>
+                  </div>
+                  <span className="status-pill bg-white/10 text-cyan-100">Merged cohort</span>
+                </div>
                 <AnimatedGrid className="mt-6 grid gap-3 sm:grid-cols-3">
                   {summaryMetrics.map((metric) => (
                     <AnimatedCard key={metric.label} className="rounded-2xl border border-white/10 bg-white/5 p-4">
@@ -147,7 +257,10 @@ export default function InstructorPage() {
 
             <AnimatedGrid as="aside" className="space-y-6">
               <AnimatedCard className="glass-card p-6">
-                <p className="section-label">At-risk learners</p>
+                <div className="flex items-center justify-between gap-4">
+                  <p className="section-label">At-risk learners</p>
+                  <span className="status-pill bg-amber-50 text-amber-700">{atRiskLearners.length} flagged</span>
+                </div>
                 <AnimatedGrid className="mt-5 space-y-3">
                   {atRiskLearners.map((learner) => (
                     <AnimatedCard key={learner.id} className="rounded-3xl border border-slate-200 bg-white p-4">
@@ -158,10 +271,12 @@ export default function InstructorPage() {
                         </div>
                         <span
                           className={`status-pill ${
-                            learner.risk === "high" ? "bg-rose-50 text-rose-700" : "bg-amber-50 text-amber-700"
+                            learner.riskLevel === "high" || learner.progress < 30
+                              ? "bg-rose-50 text-rose-700"
+                              : "bg-amber-50 text-amber-700"
                           }`}
                         >
-                          {learner.risk}
+                          {learner.riskLevel}
                         </span>
                       </div>
                       <div className="mt-4 grid grid-cols-3 gap-2 text-center">
@@ -184,6 +299,46 @@ export default function InstructorPage() {
                           <p className="text-[10px] font-bold uppercase text-slate-500">Attendance</p>
                         </div>
                       </div>
+
+                      <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          className="w-full border-blue-200 text-blue-700 hover:bg-blue-50 sm:w-auto"
+                          onClick={() => handleOpenSuggestionModal(learner)}
+                          disabled={!isFirebaseConfigured}
+                        >
+                          Add suggestion
+                        </Button>
+                        {latestSuggestionsByLearnerId.get(learner.id) ? (
+                          <p className="text-xs font-semibold uppercase tracking-[0.14em] text-slate-500">
+                            Latest update {formatSuggestionDate(latestSuggestionsByLearnerId.get(learner.id)?.createdAt ?? "")}
+                          </p>
+                        ) : null}
+                      </div>
+
+                      {latestSuggestionsByLearnerId.get(learner.id) ? (
+                        <div className="mt-4 rounded-3xl border border-blue-100 bg-blue-50/70 p-4">
+                          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                            <div>
+                              <p className="text-xs font-black uppercase tracking-[0.18em] text-blue-700">Latest suggestion</p>
+                              <p className="mt-2 text-sm font-semibold leading-6 text-slate-700">
+                                {latestSuggestionsByLearnerId.get(learner.id)?.suggestion}
+                              </p>
+                            </div>
+                            <Badge variant={getPriorityBadgeVariant(latestSuggestionsByLearnerId.get(learner.id)?.priority ?? "low")}>
+                              {(latestSuggestionsByLearnerId.get(learner.id)?.priority ?? "low").toUpperCase()} priority
+                            </Badge>
+                          </div>
+                          <div className="mt-3 flex flex-wrap gap-2 text-xs font-bold text-slate-500">
+                            <span>{latestSuggestionsByLearnerId.get(learner.id)?.actionType}</span>
+                            <span>•</span>
+                            <span>{latestSuggestionsByLearnerId.get(learner.id)?.instructorName}</span>
+                            <span>•</span>
+                            <span>Status: pending</span>
+                          </div>
+                        </div>
+                      ) : null}
                     </AnimatedCard>
                   ))}
                 </AnimatedGrid>
@@ -213,6 +368,15 @@ export default function InstructorPage() {
           </div>
         )}
       </PageTransition>
+
+      <InstructorSuggestionModal
+        learner={selectedLearner}
+        instructorName={DEFAULT_INSTRUCTOR_NAME}
+        isSaving={isSubmittingSuggestion}
+        open={Boolean(selectedLearner)}
+        onClose={handleCloseSuggestionModal}
+        onSubmit={handleCreateSuggestion}
+      />
     </main>
   );
 }

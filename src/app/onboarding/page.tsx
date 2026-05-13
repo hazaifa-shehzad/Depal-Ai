@@ -8,12 +8,13 @@ import { AnimatedCard } from "@/components/motion/animated-card";
 import { AnimatedGrid } from "@/components/motion/animated-grid";
 import { AnimatedLink } from "@/components/motion/animated-link";
 import { PageTransition } from "@/components/motion/page-transition";
+import { WeeklyRoadmap } from "@/components/student/weekly-roadmap";
 import { APP_ROUTES } from "@/lib/constants/routes";
 import {
   createStoredActiveLearner,
   normalizeGeneratedLearningPath,
-  writeStoredActiveLearner,
 } from "@/lib/utils/active-learner-storage";
+import { createLearnerId, deriveRiskLevel, saveActiveLearner, upsertStoredLearner } from "@/lib/utils/storage";
 import type { AdaptivePathApiResponse, ExperienceLevel, PreferredLearningStyle } from "@/types/ai";
 
 type OnboardingFormState = {
@@ -75,7 +76,24 @@ export default function OnboardingPage() {
       );
       const generatedPath = normalizeGeneratedLearningPath(payload, activeLearner.profile);
 
-      writeStoredActiveLearner(activeLearner);
+      saveActiveLearner(activeLearner);
+      upsertStoredLearner({
+        id: createLearnerId(activeLearner.profile.name),
+        name: activeLearner.profile.name,
+        goal: activeLearner.profile.goal,
+        track: activeLearner.learningPath.recommendedTrack || generatedPath.path.track,
+        experienceLevel: String(activeLearner.profile.experienceLevel),
+        weeklyHours: activeLearner.profile.weeklyHours,
+        preferredLearningStyle: String(activeLearner.profile.preferredLearningStyle),
+        progress: 24,
+        quizAverage: 72,
+        attendance: 92,
+        engagement: 80,
+        riskScore: 37,
+        riskLevel: deriveRiskLevel(37),
+        learningPath: activeLearner.learningPath,
+        createdAt: new Date().toISOString(),
+      });
       setResult(generatedPath);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Something went wrong.");
@@ -222,28 +240,14 @@ export default function OnboardingPage() {
                   <span className="rounded-full bg-blue-500 px-4 py-2 text-xs font-black text-white">{result.path.track}</span>
                 </div>
 
-                <AnimatedGrid className="mt-5 grid gap-3">
-                  {result.path.milestones.map((milestone) => (
-                    <AnimatedCard
-                      key={`${milestone.week}-${milestone.title}`}
-                      as="article"
-                      className="rounded-3xl border border-slate-200 bg-white p-4"
-                    >
-                      <div className="flex items-start gap-4">
-                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-blue-50 text-sm font-black text-blue-700">
-                          W{milestone.week}
-                        </span>
-                        <div>
-                          <h3 className="font-black text-slate-950">{milestone.title}</h3>
-                          <p className="mt-1 text-sm leading-6 text-slate-600">{milestone.objective}</p>
-                          <p className="mt-2 text-xs font-bold uppercase tracking-wide text-slate-500">
-                            {milestone.estimatedHours} hrs | Evidence: {milestone.evidence}
-                          </p>
-                        </div>
-                      </div>
-                    </AnimatedCard>
-                  ))}
-                </AnimatedGrid>
+                <WeeklyRoadmap
+                  className="mt-5"
+                  items={result.path.milestones}
+                  learnerName={result.learner.name}
+                  goal={result.learner.goal}
+                  track={result.path.track}
+                  weeklyHours={result.learner.weeklyHours}
+                />
 
                 <div className="mt-5 rounded-3xl border border-emerald-200 bg-emerald-50 p-5">
                   <h3 className="text-sm font-black uppercase tracking-wide text-emerald-800">Success metric</h3>

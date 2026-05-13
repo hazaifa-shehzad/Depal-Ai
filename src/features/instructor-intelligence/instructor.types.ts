@@ -3,6 +3,17 @@ import type { LearnerProfile } from '../../data/learners';
 import type { RiskPredictionResult } from '../risk-prediction/risk-prediction.types';
 
 export type RecommendationPriority = 'low' | 'medium' | 'high' | 'critical';
+export const instructorSuggestionPriorities = ['low', 'medium', 'high'] as const;
+export type InstructorSuggestionPriority = (typeof instructorSuggestionPriorities)[number];
+
+export const instructorSuggestionActionTypes = [
+  'Revision Resource',
+  'Mentor Check-in',
+  'Extra Assignment',
+  'Live Session',
+  'Progress Review',
+] as const;
+export type InstructorSuggestionActionType = (typeof instructorSuggestionActionTypes)[number];
 
 export interface LearnerSignal {
   learnerId: string;
@@ -46,4 +57,26 @@ export interface InstructorDashboard {
   recommendations: InstructorRecommendation[];
   topicHeatmap: TopicHeatmapItem[];
   generatedAt: string;
+}
+
+export interface InstructorSuggestion {
+  id: string;
+  learnerId: string;
+  learnerName: string;
+  instructorName: string;
+  suggestion: string;
+  priority: InstructorSuggestionPriority;
+  actionType: InstructorSuggestionActionType;
+  status: 'pending';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateInstructorSuggestionInput {
+  learnerId: string;
+  learnerName: string;
+  instructorName: string;
+  suggestion: string;
+  priority: InstructorSuggestionPriority;
+  actionType: InstructorSuggestionActionType;
 }

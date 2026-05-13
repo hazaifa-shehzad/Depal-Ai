@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
+import { FirebaseAnalyticsProvider } from "@/components/providers/firebase-analytics-provider";
+import { ToasterProvider } from "@/components/providers/toaster-provider";
 import "./globals.css";
 
 const inter = Inter({
@@ -24,7 +26,11 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en" className={inter.variable}>
-      <body suppressHydrationWarning>{children}</body>
+      <body suppressHydrationWarning>
+        <FirebaseAnalyticsProvider />
+        <ToasterProvider />
+        {children}
+      </body>
     </html>
   );
 }

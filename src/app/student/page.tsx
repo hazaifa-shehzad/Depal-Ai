@@ -1,9 +1,8 @@
 "use client";
 
-import { AnimatePresence, motion } from "framer-motion";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AnimatedButton } from "@/components/motion/animated-button";
 import { AnimatedCard } from "@/components/motion/animated-card";
 import { AnimatedGrid } from "@/components/motion/animated-grid";
@@ -11,9 +10,18 @@ import { AnimatedLink } from "@/components/motion/animated-link";
 import { AnimatedProgressBar } from "@/components/motion/animated-progress-bar";
 import { PageTransition } from "@/components/motion/page-transition";
 import { CountUpValue } from "@/components/shared/count-up-value";
+import { AiStudyAssistant } from "@/components/student/ai-study-assistant";
+import { WeeklyRoadmap } from "@/components/student/weekly-roadmap";
+import { Badge } from "@/components/ui/badge";
 import { APP_ROUTES } from "@/lib/constants/routes";
-import { clearStoredActiveLearner, readStoredActiveLearner } from "@/lib/utils/active-learner-storage";
-import type { StoredActiveLearner } from "@/types/ai";
+import { clearStoredActiveLearner } from "@/lib/utils/active-learner-storage";
+import { calculateRiskScore, createLearnerId, deriveRiskLevel, getActiveLearner, upsertStoredLearner } from "@/lib/utils/storage";
+import {
+  getInstructorSuggestionsByLearnerId,
+} from "@/features/instructor-intelligence/instructor-suggestions.service";
+import type { InstructorSuggestion } from "@/features/instructor-intelligence/instructor.types";
+import { isFirebaseConfigured } from "@/lib/firebase";
+import type { AssistantLearnerContext, RoadmapItem, StoredActiveLearner } from "@/types/ai";
 
 type DashboardLearner = {
   name: string;
@@ -31,14 +39,9 @@ type DashboardLearner = {
 
 type Prediction = {
   riskScore: number;
-  riskLevel: string;
+  riskLevel: "low" | "medium" | "high";
   drivers: string[];
   recommendedAction: string;
-};
-
-type AssistantMessage = {
-  sender: "student" | "assistant";
-  text: string;
 };
 
 const FALLBACK_PREDICTION: Prediction = {
@@ -81,6 +84,12 @@ function progressColor(level: string) {
   return "bg-emerald-500";
 }
 
+function suggestionPriorityVariant(priority: InstructorSuggestion["priority"]): "info" | "warning" | "danger" {
+  if (priority === "high") return "danger";
+  if (priority === "medium") return "warning";
+  return "info";
+}
+
 function buildDashboardLearner(activeLearner: StoredActiveLearner): DashboardLearner {
   const experienceLevel = String(activeLearner.profile.experienceLevel || "beginner").trim().toLowerCase();
   const weeklyHours = clampNumber(
@@ -107,23 +116,64 @@ function buildDashboardLearner(activeLearner: StoredActiveLearner): DashboardLea
   };
 }
 
-function buildRoadmapActions(activeLearner: StoredActiveLearner, learner: DashboardLearner): string[] {
-  const roadmap = (activeLearner.learningPath.roadmap ?? []).slice(0, 2).map((milestone) => {
-    const detail = milestone.objective ? ` - ${milestone.objective}` : "";
-    return `Week ${milestone.week}: ${milestone.title}${detail}`;
-  });
-  const recommendations = (activeLearner.learningPath.recommendations ?? []).slice(0, Math.max(0, 3 - roadmap.length));
-  const combined = [...roadmap, ...recommendations];
-
-  if (combined.length > 0) {
-    return combined;
+function buildRoadmapItems(activeLearner: StoredActiveLearner, learner: DashboardLearner): RoadmapItem[] {
+  const storedRoadmap = activeLearner.learningPath.roadmap ?? [];
+  if (storedRoadmap.length > 0) {
+    return storedRoadmap;
   }
 
-  return [
-    `Start the ${learner.pathTitle} and protect ${learner.weeklyHours} study hours this week.`,
-    `Focus first on the ${learner.track} fundamentals before taking on stretch work.`,
-    "Review progress at the end of the week and adapt the next milestone based on what felt difficult.",
+  const fallbackRecommendations = activeLearner.learningPath.recommendations ?? [];
+  const fallbackWeeks = [
+    {
+      title: "Foundation refresh",
+      objective: fallbackRecommendations[0] || `Start the ${learner.pathTitle} and protect ${learner.weeklyHours} study hours this week.`,
+    },
+    {
+      title: "Guided concept practice",
+      objective: fallbackRecommendations[1] || `Focus first on the ${learner.track} fundamentals before taking on stretch work.`,
+    },
+    {
+      title: "Progress review",
+      objective:
+        fallbackRecommendations[2] ||
+        "Review progress at the end of the week and adapt the next milestone based on what felt difficult.",
+    },
   ];
+
+  return fallbackWeeks.map((item, index) => ({
+    week: index + 1,
+    title: item.title,
+    objective: item.objective,
+    estimatedHours: Math.max(1, Math.round(learner.weeklyHours / 2)),
+    evidence: index === 2 ? "checkpoint review" : "practice task",
+  }));
+}
+
+function syncStoredLearnerRecord(
+  activeLearner: StoredActiveLearner,
+  learner: DashboardLearner,
+  prediction?: Prediction,
+) {
+  const riskScore = prediction?.riskScore ?? calculateRiskScore(learner);
+  const riskLevel = prediction?.riskLevel ?? deriveRiskLevel(riskScore);
+
+  upsertStoredLearner({
+    id: createLearnerId(activeLearner.profile.name),
+    name: activeLearner.profile.name,
+    goal: activeLearner.profile.goal,
+    track: activeLearner.learningPath.recommendedTrack || learner.track,
+    experienceLevel: String(activeLearner.profile.experienceLevel),
+    weeklyHours: activeLearner.profile.weeklyHours,
+    preferredLearningStyle: String(activeLearner.profile.preferredLearningStyle),
+    progress: learner.progress,
+    quizAverage: learner.quizAverage,
+    attendance: learner.attendance,
+    engagement: learner.engagement,
+    riskScore,
+    riskLevel,
+    learningPath: activeLearner.learningPath,
+    createdAt: new Date().toISOString(),
+  });
 }
 
 function parsePrediction(payload: unknown): Prediction {
@@ -133,10 +183,14 @@ function parsePrediction(payload: unknown): Prediction {
 
   const predictionRecord = payload.prediction;
   const riskScore = clampNumber(Number(predictionRecord.riskScore ?? FALLBACK_PREDICTION.riskScore), 0, 100);
-  const riskLevel =
+  const parsedRiskLevel =
     typeof predictionRecord.riskLevel === "string" && predictionRecord.riskLevel.trim()
       ? predictionRecord.riskLevel.trim().toLowerCase()
       : FALLBACK_PREDICTION.riskLevel;
+  const riskLevel =
+    parsedRiskLevel === "high" || parsedRiskLevel === "medium" || parsedRiskLevel === "low"
+      ? parsedRiskLevel
+      : deriveRiskLevel(riskScore);
   const drivers = Array.isArray(predictionRecord.drivers)
     ? predictionRecord.drivers.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
     : [];
@@ -157,21 +211,43 @@ export default function StudentPage() {
   const router = useRouter();
   const [activeLearner, setActiveLearner] = useState<StoredActiveLearner | null>(null);
   const [prediction, setPrediction] = useState<Prediction | null>(null);
+  const [instructorSuggestions, setInstructorSuggestions] = useState<InstructorSuggestion[]>([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [question, setQuestion] = useState("How should I improve my learning path this week?");
-  const [messages, setMessages] = useState<AssistantMessage[]>([
-    {
-      sender: "assistant",
-      text: "Welcome back. I can help you understand your progress, next module, and weak areas.",
-    },
-  ]);
 
   const learner = useMemo(() => (activeLearner ? buildDashboardLearner(activeLearner) : null), [activeLearner]);
 
-  const nextActions = useMemo(() => {
+  const roadmapItems = useMemo(() => {
     if (!activeLearner || !learner) return [];
-    return buildRoadmapActions(activeLearner, learner);
+    return buildRoadmapItems(activeLearner, learner);
   }, [activeLearner, learner]);
+
+  const assistantContext = useMemo<AssistantLearnerContext | null>(() => {
+    if (!activeLearner || !learner) return null;
+
+    const riskScore = prediction?.riskScore ?? calculateRiskScore(learner);
+    const riskLevel = prediction?.riskLevel ?? deriveRiskLevel(riskScore);
+
+    return {
+      name: activeLearner.profile.name,
+      goal: activeLearner.profile.goal,
+      experienceLevel: String(activeLearner.profile.experienceLevel),
+      weeklyHours: activeLearner.profile.weeklyHours,
+      preferredLearningStyle: String(activeLearner.profile.preferredLearningStyle),
+      learningPathTitle: activeLearner.learningPath.title || learner.pathTitle,
+      recommendedTrack: activeLearner.learningPath.recommendedTrack || learner.track,
+      roadmap: activeLearner.learningPath.roadmap ?? [],
+      recommendations: activeLearner.learningPath.recommendations ?? [],
+      successMetric:
+        activeLearner.learningPath.successMetric ||
+        "Stay consistent each week and complete the next milestone on schedule.",
+      progress: learner.progress,
+      quizAverage: learner.quizAverage,
+      attendance: learner.attendance,
+      engagement: learner.engagement,
+      riskScore,
+      riskLevel,
+    };
+  }, [activeLearner, learner, prediction]);
 
   function handleStartNewOnboarding() {
     clearStoredActiveLearner();
@@ -186,7 +262,7 @@ export default function StudentPage() {
     async function loadDashboard() {
       setIsLoading(true);
 
-      const storedLearner = readStoredActiveLearner();
+      const storedLearner = getActiveLearner();
       if (!storedLearner) {
         if (isMounted) {
           setActiveLearner(null);
@@ -202,6 +278,8 @@ export default function StudentPage() {
         setActiveLearner(storedLearner);
       }
 
+      syncStoredLearnerRecord(storedLearner, dashboardLearner);
+
       try {
         const riskResponse = await fetch("/api/risk-prediction", {
           method: "POST",
@@ -216,14 +294,17 @@ export default function StudentPage() {
         });
 
         const riskPayload: unknown = await riskResponse.json();
+        const parsedPrediction = parsePrediction(riskPayload);
 
         if (isMounted) {
-          setPrediction(parsePrediction(riskPayload));
+          setPrediction(parsedPrediction);
         }
+        syncStoredLearnerRecord(storedLearner, dashboardLearner, parsedPrediction);
       } catch {
         if (isMounted) {
           setPrediction(FALLBACK_PREDICTION);
         }
+        syncStoredLearnerRecord(storedLearner, dashboardLearner, FALLBACK_PREDICTION);
       } finally {
         if (isMounted) {
           setIsLoading(false);
@@ -243,37 +324,37 @@ export default function StudentPage() {
     };
   }, []);
 
-  async function askAssistant(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const trimmedQuestion = question.trim();
-    if (!trimmedQuestion || !activeLearner || !learner) return;
+  useEffect(() => {
+    if (!activeLearner || !isFirebaseConfigured) return;
 
-    setMessages((current) => [...current, { sender: "student", text: trimmedQuestion }]);
-    setQuestion("");
+    const learnerId = createLearnerId(activeLearner.profile.name);
 
-    const response = await fetch("/api/ai/assistant", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        role: "student",
-        message: trimmedQuestion,
-        context: {
-          profile: activeLearner.profile,
-          learningPath: activeLearner.learningPath,
-          dashboard: learner,
-        },
-      }),
+    let isMounted = true;
+
+    async function loadInstructorGuidance() {
+      try {
+        const learnerSuggestions = await getInstructorSuggestionsByLearnerId(learnerId);
+
+        if (isMounted) {
+          setInstructorSuggestions(learnerSuggestions);
+        }
+      } catch {
+        if (isMounted) {
+          setInstructorSuggestions([]);
+        }
+      }
+    }
+
+    loadInstructorGuidance().catch(() => {
+      if (isMounted) {
+        setInstructorSuggestions([]);
+      }
     });
-    const payload = (await response.json()) as { assistant?: { answer?: string } };
 
-    setMessages((current) => [
-      ...current,
-      {
-        sender: "assistant",
-        text: payload.assistant?.answer ?? "I could not generate a response right now.",
-      },
-    ]);
-  }
+    return () => {
+      isMounted = false;
+    };
+  }, [activeLearner]);
 
   if (isLoading) {
     return (
@@ -403,22 +484,20 @@ export default function StudentPage() {
               <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                 <div>
                   <p className="section-label">Adaptive path</p>
-                  <h2 className="heading-lg mt-2">Recommended next actions</h2>
+                  <h2 className="heading-lg mt-2">Weekly roadmap</h2>
                   <p className="mt-2 text-sm font-semibold text-slate-500">{learner.pathTitle}</p>
                 </div>
                 <span className="status-pill bg-blue-50 text-blue-700">{learner.track}</span>
               </div>
 
-              <AnimatedGrid className="mt-5 grid gap-3">
-                {nextActions.map((action, index) => (
-                  <AnimatedCard key={action} className="flex items-start gap-4 rounded-3xl border border-slate-200 bg-white p-4">
-                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-blue-50 text-sm font-black text-blue-700">
-                      {index + 1}
-                    </span>
-                    <p className="text-sm font-semibold leading-6 text-slate-700">{action}</p>
-                  </AnimatedCard>
-                ))}
-              </AnimatedGrid>
+              <WeeklyRoadmap
+                className="mt-5"
+                items={roadmapItems}
+                learnerName={learner.name}
+                goal={learner.goal}
+                track={learner.track}
+                weeklyHours={learner.weeklyHours}
+              />
 
               <div className="mt-5 rounded-3xl bg-slate-50 p-4">
                 <p className="text-xs font-black uppercase tracking-wide text-slate-500">Success metric</p>
@@ -469,39 +548,31 @@ export default function StudentPage() {
               </p>
             </AnimatedCard>
 
-            <AnimatedCard className="glass-card p-6">
-              <p className="section-label">AI study assistant</p>
-              <div className="mt-4 max-h-72 space-y-3 overflow-auto pr-1">
-                <AnimatePresence initial={false}>
-                  {messages.map((message, index) => (
-                    <motion.div
-                      key={`${message.sender}-${index}-${message.text}`}
-                      layout
-                      initial={{ opacity: 0, y: 12, scale: 0.98 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-                      className={`rounded-3xl p-4 text-sm leading-6 ${
-                        message.sender === "student" ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"
-                      }`}
-                    >
-                      {message.text}
-                    </motion.div>
-                  ))}
-                </AnimatePresence>
-              </div>
+            {instructorSuggestions[0] ? (
+              <AnimatedCard className="glass-card p-6">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <p className="section-label">Instructor guidance</p>
+                    <h2 className="mt-2 text-2xl font-black text-slate-950">Latest suggestion</h2>
+                  </div>
+                  <Badge variant={suggestionPriorityVariant(instructorSuggestions[0].priority)}>
+                    {instructorSuggestions[0].priority.toUpperCase()} priority
+                  </Badge>
+                </div>
 
-              <form onSubmit={askAssistant} className="mt-4 flex gap-2">
-                <input
-                  className="input-field"
-                  value={question}
-                  onChange={(event) => setQuestion(event.target.value)}
-                  placeholder="Ask about your path..."
-                />
-                <AnimatedButton type="submit" className="primary-btn shrink-0">
-                  Ask
-                </AnimatedButton>
-              </form>
-            </AnimatedCard>
+                <p className="mt-4 text-sm leading-6 text-slate-700">{instructorSuggestions[0].suggestion}</p>
+
+                <div className="mt-4 flex flex-wrap gap-2 text-xs font-bold text-slate-500">
+                  <span>{instructorSuggestions[0].actionType}</span>
+                  <span>•</span>
+                  <span>{instructorSuggestions[0].instructorName}</span>
+                  <span>•</span>
+                  <span>Status: pending</span>
+                </div>
+              </AnimatedCard>
+            ) : null}
+
+            {assistantContext ? <AiStudyAssistant key={assistantContext.name} learnerContext={assistantContext} /> : null}
           </AnimatedGrid>
         </section>
       </PageTransition>
